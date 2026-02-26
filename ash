@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """ash - Interactive array file explorer.
 
-Navigate HDF5, NPZ, and NPY files like a filesystem with tab completion,
-smart array previews, slicing, and built-in visualization.
+Navigate HDF5, NPZ, NPY, and PyTorch files like a filesystem with tab
+completion, smart array previews, slicing, and built-in visualization.
 
 Usage:
     ash data.h5               Interactive shell (HDF5)
     ash archive.npz           Interactive shell (NPZ)
     ash array.npy             Interactive shell (NPY)
+    ash model.pt              Interactive shell (PyTorch)
     ash data.h5 -l            List root
     ash data.h5 -c 'tree'     Run command and exit
 """
@@ -39,6 +40,13 @@ try:
 except ImportError:
     h5py = None
     _HAS_H5PY = False
+
+try:
+    import torch
+    _HAS_TORCH = True
+except ImportError:
+    torch = None
+    _HAS_TORCH = False
 
 
 # ── NPY/NPZ wrappers (h5py-like interface) ──────────────────
@@ -155,6 +163,178 @@ class NpzGroup:
 
     def close(self):
         self._npz.close()
+
+
+# ── PyTorch wrappers (h5py-like interface) ──────────────────
+
+def _torch_to_numpy(tensor):
+    """Convert a torch.Tensor to a numpy array."""
+    return tensor.detach().cpu().numpy()
+
+
+class PtDataset:
+    """Wraps a numpy array (converted from torch.Tensor) to look like h5py.Dataset."""
+    _is_dataset = True
+    _is_group = False
+
+    def __init__(self, arr, name='/data'):
+        self._arr = arr
+        self.name = name
+        self.shape = arr.shape
+        self.dtype = arr.dtype
+        self.chunks = None
+        self.compression = None
+        self.compression_opts = None
+        self.shuffle = False
+        self.maxshape = arr.shape
+        self.fillvalue = None
+        self.attrs = _FakeAttrs()
+        self.id = _FakeId(arr.nbytes if hasattr(arr, 'nbytes') else
+                          int(np.prod(arr.shape)) * arr.dtype.itemsize)
+
+    def __getitem__(self, key):
+        return self._arr[key]
+
+    def __len__(self):
+        return self.shape[0] if self.shape else 1
+
+
+class PtScalar:
+    """Wraps a scalar value (int, float, string) as a dataset-like object."""
+    _is_dataset = True
+    _is_group = False
+
+    def __init__(self, value, name='/scalar'):
+        self._value = value
+        self.name = name
+        if isinstance(value, (int, float, bool)):
+            arr = np.array(value)
+            self.shape = arr.shape
+            self.dtype = arr.dtype
+            self._arr = arr
+        else:
+            self._arr = np.array(str(value))
+            self.shape = self._arr.shape
+            self.dtype = self._arr.dtype
+        self.chunks = None
+        self.compression = None
+        self.compression_opts = None
+        self.shuffle = False
+        self.maxshape = self.shape
+        self.fillvalue = None
+        self.attrs = _FakeAttrs({'type': type(value).__name__})
+        self.id = _FakeId(self._arr.nbytes)
+
+    def __getitem__(self, key):
+        return self._arr[key]
+
+    def __len__(self):
+        return self.shape[0] if self.shape else 1
+
+
+class PtGroup:
+    """Wraps a dict (e.g. state_dict or checkpoint) to look like h5py.Group/File."""
+    _is_dataset = False
+    _is_group = True
+
+    def __init__(self, data_dict, name='/', filename=''):
+        self.name = name
+        self.attrs = _FakeAttrs()
+        self._filename = filename
+        self._children = {}  # name -> PtDataset | PtGroup | PtScalar
+
+        for key, value in data_dict.items():
+            child_name = f"{name.rstrip('/')}/{key}" if name != '/' else f"/{key}"
+            if _HAS_TORCH and isinstance(value, torch.Tensor):
+                arr = _torch_to_numpy(value)
+                self._children[str(key)] = PtDataset(arr, name=child_name)
+            elif isinstance(value, np.ndarray):
+                self._children[str(key)] = PtDataset(value, name=child_name)
+            elif isinstance(value, dict):
+                self._children[str(key)] = PtGroup(value, name=child_name, filename=filename)
+            elif isinstance(value, (int, float, bool, str)):
+                self._children[str(key)] = PtScalar(value, name=child_name)
+            elif isinstance(value, (list, tuple)):
+                try:
+                    arr = np.array(value)
+                    self._children[str(key)] = PtDataset(arr, name=child_name)
+                except (ValueError, TypeError):
+                    # Non-convertible list, skip
+                    pass
+
+        self._names = sorted(self._children.keys())
+
+    def keys(self):
+        return self._names
+
+    def __getitem__(self, key):
+        key = key.lstrip('/')
+        # Direct child
+        if key in self._children:
+            return self._children[key]
+        # Nested path lookup (e.g. "layer1/weight")
+        parts = key.split('/', 1)
+        if len(parts) == 2 and parts[0] in self._children:
+            child = self._children[parts[0]]
+            if hasattr(child, '__getitem__') and getattr(child, '_is_group', False):
+                return child[parts[1]]
+        raise KeyError(key)
+
+    def __len__(self):
+        return len(self._names)
+
+    def __iter__(self):
+        return iter(self._names)
+
+    def __contains__(self, key):
+        key = key.lstrip('/')
+        if key in self._children:
+            return True
+        parts = key.split('/', 1)
+        if len(parts) == 2 and parts[0] in self._children:
+            child = self._children[parts[0]]
+            if getattr(child, '_is_group', False):
+                return parts[1] in child
+        return False
+
+    def visititems(self, func):
+        prefix = self.name.rstrip('/') + '/' if self.name != '/' else '/'
+        for child_name in self._names:
+            child = self._children[child_name]
+            rel = child.name[len('/'):] if child.name.startswith('/') else child.name
+            func(rel, child)
+            if getattr(child, '_is_group', False):
+                child.visititems(func)
+
+    def close(self):
+        pass
+
+
+class PtRoot(PtGroup):
+    """Root wrapper for a PyTorch save file. Handles both single tensors and dicts."""
+
+    def __init__(self, data, filename=''):
+        if _HAS_TORCH and isinstance(data, torch.Tensor):
+            # Single tensor: wrap like NpyRoot with a 'data' key
+            arr = _torch_to_numpy(data)
+            super().__init__({}, name='/', filename=filename)
+            self._children['data'] = PtDataset(arr, '/data')
+            self._names = ['data']
+        elif isinstance(data, np.ndarray):
+            super().__init__({}, name='/', filename=filename)
+            self._children['data'] = PtDataset(data, '/data')
+            self._names = ['data']
+        elif isinstance(data, dict):
+            super().__init__(data, name='/', filename=filename)
+        else:
+            # Fallback: try to convert to numpy
+            try:
+                arr = np.array(data)
+                super().__init__({}, name='/', filename=filename)
+                self._children['data'] = PtDataset(arr, '/data')
+                self._names = ['data']
+            except (ValueError, TypeError):
+                super().__init__({}, name='/', filename=filename)
 
 
 def _is_group(obj):
@@ -324,6 +504,8 @@ class AShell(cmd.Cmd):
             return 'npy'
         elif ext == '.npz':
             return 'npz'
+        elif ext in ('.pt', '.pth', '.bin', '.ckpt'):
+            return 'pt'
         else:
             return 'hdf5'
 
@@ -336,6 +518,12 @@ class AShell(cmd.Cmd):
         elif fmt == 'npz':
             npz = np.load(filename, allow_pickle=False)
             return NpzGroup(npz, filename=filename)
+        elif fmt == 'pt':
+            if not _HAS_TORCH:
+                print("PyTorch files require torch: pip install torch", file=sys.stderr)
+                sys.exit(1)
+            data = torch.load(filename, map_location='cpu', weights_only=False)
+            return PtRoot(data, filename)
         else:
             if not _HAS_H5PY:
                 print("HDF5 files require h5py: pip install h5py", file=sys.stderr)
@@ -2479,7 +2667,7 @@ class AShell(cmd.Cmd):
 def main():
     import argparse
     parser = argparse.ArgumentParser(
-        description='ash - Interactive array file explorer (HDF5, npy, npz)',
+        description='ash - Interactive array file explorer (HDF5, npy, npz, PyTorch)',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=textwrap.dedent("""\
             Interactive commands:
@@ -2497,7 +2685,7 @@ def main():
               export <ds>[sl] out.npy  save slice to file
         """),
     )
-    parser.add_argument('file', help='File to open (HDF5, .npy, .npz)')
+    parser.add_argument('file', help='File to open (HDF5, .npy, .npz, .pt/.pth)')
     parser.add_argument('--no-color', action='store_true', help='Disable colors')
     parser.add_argument('-c', '--command', help='Run command and exit')
     parser.add_argument('-l', '--ls', action='store_true', help='List root contents')
